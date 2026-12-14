@@ -441,3 +441,59 @@ verified working and is the recommended console form.
 - Error handling must be host-side. Range checks in `MicrowaveConstraints` are
   the only protection against out-of-range set-points, because the instrument
   reports nothing.
+
+---
+
+## 9. Lucid Desktop modules (LS3081D / LS6081D / LS1291D)
+
+The Desktop is **not a USB HID device**. It exposes a Silicon Labs **CP2130
+USB-to-SPI bridge** — Windows hardware ID `USB\VID_10C4&PID_87A0`. The
+`HidDeviceFilter` search for vendor `0x168C` returns `[]` on a Desktop; that is
+expected, not a driver fault.
+
+Evidence: customer LS6081D, pywinusb probe returned `[]`, Device Manager
+reported `Silicon Labs CP2130 USB to SPI Bridge` (`VID_10C4 / PID_87A0`).
+
+### Transport
+
+`on_activate` now falls back to the CP2130 when no Tabor HID device is found:
+
+- `_find_cp2130()` uses `pyusb` (`usb.core.find`) on `cp2130VendorId` /
+  `cp2130ProductId` (config options, default `0x10C4` / `0x87A0`).
+- `self._transport` is `'hid'` or `'cp2130'`; `_command_wait` dispatches to
+  `_command_hid` or `_command_cp2130`.
+- The SCPI command layer is unchanged — the Desktop speaks the same SCPI
+  strings as the Portable, just over SPI.
+
+CP2130 SPI framing (from the CP2130 interface spec AN792 and the `cp2130`
+Python SDK): 8-byte little-endian header `<HBBI` = report id `0x0000`,
+command (`0x00` read / `0x01` write / `0x02` write-read), reserved `0x00`,
+4-byte payload length, then the SPI payload. Write-read is used for every
+command (SCPI query returns MISO bytes; set commands return NULs which are
+stripped). Bulk OUT endpoint `0x01`, bulk IN endpoint `0x82`.
+**Unverified on hardware** — no Desktop on the bench; framing is from the
+CP2130 spec, not observed.
+
+### Prerequisites on the PC
+
+- Install the **Tabor "Lucid series USB device driver"** from
+  taborelec.com/downloads against the CP2130 (Desktop manual §3.1.1). That is
+  a WinUSB INF; without it pyusb cannot open the bridge.
+- `pip install pyusb` in the qudi environment.
+
+### Model limits
+
+`*IDN?` is now captured and parsed into `self._model`. Default frequency
+limits derive from it: `LS3081D`/`LS6081D`/`LS1291D` -> 100 kHz–6 GHz;
+`LSX` -> 50 kHz–40 GHz; otherwise 9 kHz–12 GHz. `frequency_min` /
+`frequency_max` in config still override.
+
+Still open: dwell floor and scan-size limits are not yet model-specific
+(the LS6081D sheet gives 10 us dwell and 2–4096 list points; the driver still
+floors dwell at 100 us).
+
+### Config
+
+Add `cp2130VendorId : 0x10C4` and `cp2130ProductId : 0x87A0` to a Desktop
+stanza (defaults exist, so optional). The `tabor_12G` stanza still carries
+`teLucidBenchtopId : 0x1202`; the correct Benchtop ID is `0x3002`.

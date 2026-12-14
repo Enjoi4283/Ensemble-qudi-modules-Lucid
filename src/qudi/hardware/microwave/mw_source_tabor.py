@@ -16,6 +16,12 @@ import pywinusb.hid as hid
 import time
 import numpy as np
 
+try:
+    import usb.core
+    import usb.util
+except ImportError:
+    usb = None
+
 from qudi.util.mutex import Mutex
 from qudi.core.configoption import ConfigOption
 from qudi.interface.microwave_interface import MicrowaveInterface, MicrowaveConstraints
@@ -35,7 +41,11 @@ class MicrowaveTabor(MicrowaveInterface):
             teLucidPortableId : 0x6081  # Use this for Lucid Portable - 6GHz + 1 Channel
             teLucidBenchtopId : 0x1202  # Use this for Lucid Benchtop - 12GHz + 2 Channels
             BUFFER_SIZE : 256
-            FM_MODE     : 0             # 1-ON, 0-OFF          
+            FM_MODE     : 0             # 1-ON, 0-OFF
+            # Lucid Desktop modules (LS3081D/LS6081D/LS1291D) are not HID.
+            # They expose a Silicon Labs CP2130 USB-to-SPI bridge.
+            cp2130VendorId  : 0x10C4
+            cp2130ProductId : 0x87A0
 
     tabor_3G:
         module.Class: 'microwave.mw_source_tabor.MicrowaveTabor'
@@ -47,12 +57,16 @@ class MicrowaveTabor(MicrowaveInterface):
             teLucidBenchtopId : 0x3002  # Use this for Lucid Benchtop - 12GHz + 2 Channels
             BUFFER_SIZE : 256
             FM_MODE     : 0             # 1-ON, 0-OFF
+            cp2130VendorId  : 0x10C4
+            cp2130ProductId : 0x87A0
     """
 
     teVendorId  = ConfigOption('teVendorId', default = 0x168C)
     teLucidDesktopId  = ConfigOption('teLucidDesktopId', default = 0x6002)
     teLucidPortableId = ConfigOption('teLucidPortableId', default = 0x6081)
     teLucidBenchtopId = ConfigOption('teLucidBenchtopId', default = 0x3002)
+    cp2130VendorId = ConfigOption('cp2130VendorId', default=0x10C4)
+    cp2130ProductId = ConfigOption('cp2130ProductId', default=0x87A0)
     channel = ConfigOption('channel', default= 1)
     BUFFER_SIZE = ConfigOption('BUFFER_SIZE', default = 256)
     _rising_edge_trigger = ConfigOption('rising_edge_trigger', default=True)
@@ -79,6 +93,27 @@ class MicrowaveTabor(MicrowaveInterface):
         self._temp_read = None # temp variable, use to store the readed information
                                # used in func readData
         self._list_state = 0   #tabor LS3082B is broken to show the real state of list
+        self._transport = None  # 'hid' (Portable/Benchtop) or 'cp2130' (Desktop)
+        self._idn = None
+    def _find_cp2130(self):
+        """Locate a Lucid Desktop's Silicon Labs CP2130 USB-to-SPI bridge.
+
+        Desktop modules (LS3081D / LS6081D / LS1291D) do not expose the
+        256-byte HID interface the Portable/Benchtop use. They enumerate as a
+        CP2130 (VID 0x10C4, PID 0x87A0) and take SCPI over SPI instead.
+
+        Returns the pyusb device, or None if pyusb is unavailable or no
+        bridge is attached. A CP2130 on the bus does not by itself prove a
+        Lucid is behind it, but it is the only Desktop transport available.
+        """
+        if usb is None:
+            return None
+        try:
+            return usb.core.find(idVendor=int(self.cp2130VendorId),
+                                 idProduct=int(self.cp2130ProductId))
+        except usb.core.NoBackendError:
+            return None
+
     def on_activate(self):
         """ Initialisation performed during activation of the module."""
         # Connect to hardware
@@ -105,22 +140,35 @@ class MicrowaveTabor(MicrowaveInterface):
             ).get_devices()
             devices.extend(found)
 
-        if not devices:
+        if devices:
+            self._device = devices[0]
+            self._transport = 'hid'
+        else:
+            # Lucid Desktop modules are not HID devices. They present a
+            # Silicon Labs CP2130 USB-to-SPI bridge, so look for that too.
+            self._device = self._find_cp2130()
+            self._transport = 'cp2130' if self._device is not None else None
+
+        if self._device is None:
             raise RuntimeError(
-                'No Tabor Lucid device found on USB. Searched vendor 0x{:04X} '
-                'with product IDs {}.'.format(
+                'No Tabor Lucid device found on USB. Searched HID vendor 0x{:04X} '
+                'with product IDs {} and CP2130 bridge 0x{:04X}:0x{:04X}.'.format(
                     self.teVendorId,
-                    ', '.join('0x{:04X}'.format(p) for p in device_ids))
+                    ', '.join('0x{:04X}'.format(p) for p in device_ids),
+                    self.cp2130VendorId,
+                    self.cp2130ProductId)
             )
-        self._device = devices[0]
-        
+
         # Open device
         # self._device.open() not necessary in usb mode
 
         # Reset device
         self._command_wait('*CLS\n')
         self._command_wait('*RST\n') # reset the whole Tabor
-        self._command_wait('*IDN?\n')
+        idn = self._command_wait('*IDN?\n')
+        if idn:
+            self._idn = idn.strip()
+            self._model = self._idn.split(',')[1] if ',' in self._idn else self._idn
         # set the default states
         command_channel = ':INST ' + str(self.channel)
         self._command_wait(command_channel) # choose channel
@@ -130,11 +178,21 @@ class MicrowaveTabor(MicrowaveInterface):
         self._command_wait(':TRIG:ADV STEP')  # only running with trigger
         
         # Generate constraints
-        # self._model == 'LS3082B':
         # Lucid family limits. The original (1e8, 3e9) was a workaround; the
-        # hardware floor is 9 kHz and the ceiling depends on the model, so set
-        # the per-model values from config and let these act as fallbacks.
-        freq_limits = (9e3, 12e9)
+        # hardware floor and ceiling depend on the model. Derive the defaults
+        # from the *IDN? model string where possible, then let the config
+        # frequency_min/frequency_max override them.
+        #   LS6081D (Desktop)  : 100 kHz - 6 GHz
+        #   LS6081P (Portable) : 9 kHz   - 12 GHz
+        #   LS6081/12G Benchtop : 9 kHz   - 12 GHz
+        # LSX variants extend to 40 GHz.
+        model = (self._model or '').upper()
+        if 'LS6081D' in model or 'LS3081D' in model or 'LS1291D' in model:
+            freq_limits = (100e3, 6e9)
+        elif 'LSX' in model:
+            freq_limits = (50e3, 40e9)
+        else:
+            freq_limits = (9e3, 12e9)
         power_limits = (-100, 20)
 
         # Apply configured soft-boundaries
@@ -175,7 +233,14 @@ class MicrowaveTabor(MicrowaveInterface):
     def on_deactivate(self):
         """ Cleanup performed during deactivation of the module. """
         # Close device
-        self._device.close()
+        if self._transport == 'cp2130':
+            if usb is not None:
+                try:
+                    usb.util.dispose_resources(self._device)
+                except Exception:
+                    pass
+        else:
+            self._device.close()
     
     @property
     def constraints(self):
@@ -430,8 +495,14 @@ class MicrowaveTabor(MicrowaveInterface):
         return None
 
     def _command_wait(self, command_str):
-        """ Writes the command in command_str via Pywinusb and waits until the device has finished
+        """ Writes the command in command_str and waits until the device has finished
         processing it.
+
+        Two transports exist:
+          * 'hid'   - Portable / Benchtop: 256-byte HID output report, ASCII at
+                      byte offset 3, response via the raw-data handler.
+          * 'cp2130'- Desktop: Silicon Labs CP2130 USB-to-SPI bridge, the SPI
+                      transfer is a CP2130 write-read of the ASCII command.
 
         @param str command_str: The command to be written
         """
@@ -439,6 +510,20 @@ class MicrowaveTabor(MicrowaveInterface):
             print("No device provided")
             return
 
+        if self._transport == 'cp2130':
+            response = self._command_cp2130(command_str)
+        else:
+            response = self._command_hid(command_str)
+
+        if response is not None and 'SCPI ERROR' in response.upper():
+            raise RuntimeError(
+                'Instrument rejected command {!r}: {}'.format(
+                    command_str.strip(), response.strip())
+            )
+        return response
+
+    def _command_hid(self, command_str):
+        """HID transport for Portable/Benchtop (256-byte report, byte 3)."""
         self._temp_read = None
         buffer = [0x00] * self.BUFFER_SIZE
         sendData = bytearray(command_str, 'utf-8')
@@ -454,14 +539,52 @@ class MicrowaveTabor(MicrowaveInterface):
                 break
             time.sleep(0.02)
         self._device.close()
+        return self._temp_read
 
-        response = self._temp_read
-        if response is not None and 'SCPI ERROR' in response.upper():
+    def _command_cp2130(self, command_str):
+        """SPI transport for Lucid Desktop modules.
+
+        The Desktop puts a CP2130 USB-to-SPI bridge between the PC and the
+        instrument. The CP2130 has no USBTMC/HID endpoint; a transfer is a
+        bulk write of a CP2130 command block followed by a bulk read of the
+        response. The Lucid SPI layer speaks SCPI, so the command string is
+        the same as the HID path but is framed by the bridge, not by a HID
+        report.
+
+        The bridge interface is left to the caller-installed driver (the
+        Tabor "Lucid series USB device driver", a WinUSB INF). pyusb/libusb
+        is used directly here; on Windows the WinUSB binding must be in
+        place or the transfer raises.
+        """
+        payload = command_str.encode('utf-8')
+
+        # CP2130 SPI transfer framing, from the CP2130 interface spec (AN792)
+        # and the cp2130 Python SDK: an 8-byte little-endian header
+        # <report id:2><command:1><reserved:1><length:4> followed by the SPI
+        # payload. command 0x02 = write-read (SCPI query, returns the same
+        # number of MISO bytes), 0x01 = write-only (set command).
+        import struct
+        header = struct.pack('<HBBI', 0x0000, 0x02, 0x00, len(payload))
+
+        try:
+            self._device.write(0x01, header + payload, timeout=1500)
+        except Exception as exc:
             raise RuntimeError(
-                'Instrument rejected command {!r}: {}'.format(
-                    command_str.strip(), response.strip())
-            )
-        return response
+                'CP2130 bulk write failed for {!r}: {}'.format(
+                    command_str.strip(), exc))
+
+        # Write-read always returns len(payload) MISO bytes; for a set
+        # command the Lucid returns NULs, which drop out on decode.
+        try:
+            read = self._device.read(0x82, len(payload), timeout=1500)
+        except Exception as exc:
+            # Timeout on a set-command is normal (no response). Return None
+            # rather than treating it as a hard failure.
+            return None
+        if read is None:
+            return None
+        return bytes(read).replace(b'\x00', b'').decode('utf-8', errors='ignore')
+
     
     
     def _wait_output_state(self, expected, attempts=10, interval=0.2):
