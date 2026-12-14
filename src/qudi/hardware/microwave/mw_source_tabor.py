@@ -114,6 +114,24 @@ class MicrowaveTabor(MicrowaveInterface):
         except usb.core.NoBackendError:
             return None
 
+    def _cp2130_endpoints(self):
+        """Pick the bulk endpoints from the CP2130 usbConfig TransferPriority byte.
+
+        AN792 and the AN792SW example show the CP2130 assigns endpoints two
+        ways depending on usbConfig[8] (TransferPriority):
+          * HighPriorityWrite (byte != 0): write 0x01, read 0x82
+          * HighPriorityRead  (byte == 0): write 0x02, read 0x81
+        Hardcoding 0x01/0x82 breaks on a unit configured the other way.
+        """
+        write_ep, read_ep = 0x01, 0x82
+        try:
+            cfg = self._device.ctrl_transfer(0xC0, 0x60, 0, 0, 9)
+            if cfg and len(cfg) >= 9 and not cfg[8]:
+                write_ep, read_ep = 0x02, 0x81
+        except Exception:
+            pass
+        return write_ep, read_ep
+
     def on_activate(self):
         """ Initialisation performed during activation of the module."""
         # Connect to hardware
@@ -583,7 +601,8 @@ class MicrowaveTabor(MicrowaveInterface):
         header = struct_import.pack('<HBBI', 0x0000, cmd, 0x00, len(payload))
 
         try:
-            self._device.write(0x01, header + payload, timeout=1500)
+            write_ep, read_ep = self._cp2130_endpoints()
+            self._device.write(write_ep, header + payload, timeout=1500)
         except Exception as exc:
             raise RuntimeError(
                 'CP2130 bulk write failed for {!r}: {}'.format(
@@ -593,8 +612,9 @@ class MicrowaveTabor(MicrowaveInterface):
             # Set command: the instrument does not answer. Nothing to read.
             return None
 
+        write_ep, read_ep = self._cp2130_endpoints()
         try:
-            read = self._device.read(0x82, len(payload), timeout=1500)
+            read = self._device.read(read_ep, len(payload), timeout=1500)
         except Exception:
             return None
         if read is None:
