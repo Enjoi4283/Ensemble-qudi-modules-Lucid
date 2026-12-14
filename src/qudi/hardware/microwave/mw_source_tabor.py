@@ -169,6 +169,15 @@ class MicrowaveTabor(MicrowaveInterface):
         if idn:
             self._idn = idn.strip()
             self._model = self._idn.split(',')[1] if ',' in self._idn else self._idn
+        elif self._transport == 'cp2130':
+            # The CP2130 was found but nothing answered *IDN?. Most likely
+            # cause is the wrong WinUSB binding or a framing mismatch, so
+            # fail here rather than reporting a half-working module.
+            raise RuntimeError(
+                'CP2130 bridge found at 0x{:04X}:0x{:04X} but the Lucid '
+                'did not answer *IDN?. Check that the Tabor Lucid USB device '
+                'driver is bound to the CP2130 and that pyusb can open it.'.format(
+                    self.cp2130VendorId, self.cp2130ProductId))
         # set the default states
         command_channel = ':INST ' + str(self.channel)
         self._command_wait(command_channel) # choose channel
@@ -563,8 +572,15 @@ class MicrowaveTabor(MicrowaveInterface):
         # <report id:2><command:1><reserved:1><length:4> followed by the SPI
         # payload. command 0x02 = write-read (SCPI query, returns the same
         # number of MISO bytes), 0x01 = write-only (set command).
-        import struct
-        header = struct.pack('<HBBI', 0x0000, 0x02, 0x00, len(payload))
+        #
+        # Split into write (0x01) for set commands and write-read (0x02) for
+        # queries. Using write-read for a set command makes the bridge clock
+        # MISO for the same number of bytes; if that path is wrong on the
+        # instrument it would corrupt the next query's response.
+        struct_import = __import__('struct')
+        is_query = '?' in command_str
+        cmd = 0x02 if is_query else 0x01
+        header = struct_import.pack('<HBBI', 0x0000, cmd, 0x00, len(payload))
 
         try:
             self._device.write(0x01, header + payload, timeout=1500)
@@ -573,13 +589,13 @@ class MicrowaveTabor(MicrowaveInterface):
                 'CP2130 bulk write failed for {!r}: {}'.format(
                     command_str.strip(), exc))
 
-        # Write-read always returns len(payload) MISO bytes; for a set
-        # command the Lucid returns NULs, which drop out on decode.
+        if not is_query:
+            # Set command: the instrument does not answer. Nothing to read.
+            return None
+
         try:
             read = self._device.read(0x82, len(payload), timeout=1500)
-        except Exception as exc:
-            # Timeout on a set-command is normal (no response). Return None
-            # rather than treating it as a hard failure.
+        except Exception:
             return None
         if read is None:
             return None
