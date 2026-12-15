@@ -109,10 +109,23 @@ class MicrowaveTabor(MicrowaveInterface):
         if usb is None:
             return None
         try:
-            return usb.core.find(idVendor=int(self.cp2130VendorId),
-                                 idProduct=int(self.cp2130ProductId))
+            device = usb.core.find(idVendor=int(self.cp2130VendorId),
+                                   idProduct=int(self.cp2130ProductId))
         except usb.core.NoBackendError:
             return None
+        if device is None:
+            return None
+        # Configuring and claiming interface 0 is mandatory before any bulk
+        # transfer. pyusb's Device has no claim_interface method; the call
+        # lives in usb.util (or on the configuration's interface object).
+        try:
+            device.set_configuration()
+            usb.util.claim_interface(device, 0)
+        except usb.core.USBError as exc:
+            raise RuntimeError(
+                'CP2130 bridge found but interface 0 could not be claimed: '
+                '{}'.format(exc))
+        return device
 
     def _cp2130_endpoints(self):
         """Pick the bulk endpoints from the CP2130 usbConfig TransferPriority byte.
