@@ -174,7 +174,7 @@ class MicrowaveTabor(MicrowaveTaborBase):
 
     def _query_sysinfo(self):
         """0xD2 system information block."""
-        raw = self._bin_query(self.QUERY_SYSINFO, nparams=1, response_len=24)
+        raw = self._bin_query(self.QUERY_SYSINFO, nparams=23, response_len=24)
         info = {}
         if not raw or len(raw) < 10:
             return info
