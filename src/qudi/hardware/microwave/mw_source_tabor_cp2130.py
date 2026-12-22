@@ -146,6 +146,10 @@ class MicrowaveTabor(MicrowaveTaborBase):
             raise RuntimeError('CP2130 bulk write failed: {}'.format(exc))
         if write_only:
             return None
+        # The bridge needs a moment to answer a query: the verified bench
+        # script always slept 50 ms between write and read, and reading
+        # straight away returns 0xFF fill.
+        time.sleep(0.05)
         try:
             raw = self._device.read(read_ep, 64, timeout=1500)
         except Exception:
@@ -173,8 +177,14 @@ class MicrowaveTabor(MicrowaveTaborBase):
     # ------------------------------------------------------------------
 
     def _query_sysinfo(self):
-        """0xD2 system information block."""
-        raw = self._bin_query(self.QUERY_SYSINFO, nparams=1, response_len=24)
+        """0xD2 system information block.
+
+        Bench-verified form: the 0xD2 command is padded with zeros to a
+        48-byte payload (header length 48), then a 64-byte read after a
+        50 ms settle returns the block.
+        """
+        payload = bytes([self.QUERY_SYSINFO]).ljust(48, b'\x00')
+        raw = self._bin_xfer(payload, write_only=False)
         info = {}
         if not raw or len(raw) < 10:
             return info
