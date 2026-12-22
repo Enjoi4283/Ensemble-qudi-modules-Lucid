@@ -91,8 +91,15 @@ class MicrowaveTabor(MicrowaveTaborBase):
     # ------------------------------------------------------------------
 
     def _find_cp2130(self):
-        device = usb.core.find(idVendor=int(self.cp2130VendorId),
-                               idProduct=int(self.cp2130ProductId))
+        device = None
+        try:
+            device = usb.core.find(idVendor=int(self.cp2130VendorId),
+                                    idProduct=int(self.cp2130ProductId))
+        except usb.core.NoBackendError:
+            # On Windows pyusb has no built-in backend and libusb-package
+            # is not found by the default search. Retry with the DLL path
+            # that libusb-package ships.
+            device = self._find_cp2130_with_package_backend()
         if device is None:
             raise RuntimeError(
                 'No CP2130 bridge 0x{:04X}:0x{:04X} found on USB.'.format(
@@ -100,6 +107,22 @@ class MicrowaveTabor(MicrowaveTaborBase):
         device.set_configuration()
         usb.util.claim_interface(device, 0)
         return device
+
+    def _find_cp2130_with_package_backend(self):
+        """Locate the bridge using libusb-package's bundled libusb DLL."""
+        try:
+            import libusb_package
+        except ImportError:
+            raise usb.core.NoBackendError(
+                'No USB backend available. On Windows install libusb-package '
+                'into the qudi environment: pip install libusb-package')
+        backend = libusb_package.get_libusb1_backend()
+        if backend is None:
+            raise usb.core.NoBackendError(
+                'libusb-package was found but its libusb backend failed to load.')
+        return usb.core.find(backend=backend,
+                             idVendor=int(self.cp2130VendorId),
+                             idProduct=int(self.cp2130ProductId))
 
     def _cp2130_endpoints(self):
         """Bulk endpoints from usbConfig TransferPriority (see AN792)."""
