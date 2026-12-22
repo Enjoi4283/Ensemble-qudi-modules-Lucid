@@ -445,8 +445,12 @@ class MicrowaveTaborBase(MicrowaveInterface):
     def _build_constraints(self):
         """Derive the MicrowaveConstraints from the model and config overrides."""
         model = (self._model or '').upper()
-        if 'LS6081D' in model or 'LS3081D' in model or 'LS1291D' in model:
+        if 'LS3081D' in model:
+            freq_limits = (100e3, 3e9)
+        elif 'LS6081D' in model:
             freq_limits = (100e3, 6e9)
+        elif 'LS1291D' in model:
+            freq_limits = (100e3, 12e9)
         elif 'LSX' in model:
             freq_limits = (50e3, 40e9)
         else:
