@@ -30,6 +30,7 @@ command 0x01 = write-only (set), 0x02 = write-read (query).
 import struct
 import time
 
+import numpy as np
 import usb.core
 import usb.util
 
@@ -53,6 +54,7 @@ class MicrowaveTabor(MicrowaveTaborBase):
     QUERY_TRIG_EDGE = 0xA0
     QUERY_TRIG_ADVANCE = 0xA1
     QUERY_LIST = 0x9D
+    QUERY_SWEEP = 0x91
     QUERY_SYSINFO = 0xD2       # 24-byte system information block
 
     def on_activate(self):
@@ -188,7 +190,12 @@ class MicrowaveTabor(MicrowaveTaborBase):
           :TRIG:EDG POS|NEG              -> 0x20
           :TRIG:ADV STEP|ONC             -> 0x21
           :LIST ON|OFF                   -> 0x1D
-          :FRSW ON|OFF                   -> not available (sweep unsupported)
+          :FRSW ON|OFF / :FRSW?          -> 0x11 / 0x91
+          :FRSW:STAR <hz>                -> 0x12 (6-byte LE mHz)
+          :FRSW:STOP <hz>                -> 0x13 (6-byte LE mHz)
+          :FRSW:STEP <n>                 -> 0x14 (2-byte LE steps)
+          :FRSW:TIME <s>                 -> 0x15 (5-byte LE, 6.4 ns units)
+          :FRSW:DIR NORM|UPD             -> 0x16 (0 normal / 1 updown)
           :LIST:DEF ...                  -> list upload (see _write_list)
         """
         cmd = self._escape(command_str)
@@ -213,8 +220,10 @@ class MicrowaveTabor(MicrowaveTaborBase):
                     return None
                 return 'ON' if (raw[1] & 0x01) else 'OFF'
             if 'FRSW' in cmd:
-                # Sweep mode is not supported on the binary transport.
-                return 'OFF'
+                raw = self._bin_query(self.QUERY_SWEEP, nparams=1, response_len=2)
+                if not raw or len(raw) < 2:
+                    return 'OFF'
+                return 'ON' if (raw[1] & 0x01) else 'OFF'
             return None
 
         # Sets
@@ -247,6 +256,27 @@ class MicrowaveTabor(MicrowaveTaborBase):
             self._list_state = 1 if on else 0
             return self._bin_set(0x1D, bytes([1 if on else 0]))
         if cmd.startswith(':FRSW'):
+            parts = cmd.split()
+            if ':STAR' in cmd:
+                value = float(parts[-1])
+                return self._bin_set(0x12, int(round(value * 1000)).to_bytes(6, 'little'))
+            if ':STOP' in cmd:
+                value = float(parts[-1])
+                return self._bin_set(0x13, int(round(value * 1000)).to_bytes(6, 'little'))
+            if ':STEP' in cmd:
+                return self._bin_set(0x14, int(round(float(parts[-1]))).to_bytes(2, 'little'))
+            if ':TIME' in cmd:
+                # 6.4 ns units
+                value = float(parts[-1])
+                ticks = int(round(value / 6.4e-9))
+                return self._bin_set(0x15, ticks.to_bytes(5, 'little'))
+            if ':DIR' in cmd:
+                updown = 'UPD' in parts[-1].upper()
+                return self._bin_set(0x16, bytes([1 if updown else 0]))
+            if parts[-1] == 'ON':
+                return self._bin_set(0x11, bytes([0x01]))
+            if parts[-1] == 'OFF':
+                return self._bin_set(0x11, bytes([0x00]))
             return None
         if cmd in ('*CLS', '*RST'):
             return None
@@ -263,8 +293,47 @@ class MicrowaveTabor(MicrowaveTaborBase):
     # ------------------------------------------------------------------
 
     def _in_sweep_mode(self):
-        # Sweep is not available on the CP2130 binary transport.
-        return False
+        raw = self._bin_query(self.QUERY_SWEEP, nparams=1, response_len=2)
+        if not raw or len(raw) < 2:
+            return False
+        return bool(raw[1] & 0x01)
+
+    def _write_sweep(self):
+        """Configure and arm a frequency sweep over CP2130.
+
+        Mirrors the HID path (triggered run mode, timer trigger source, one
+        trigger runs the whole sweep) using the binary sweep commands:
+          0x11 on/off, 0x12 start (6B LE mHz), 0x13 stop (6B LE mHz),
+          0x14 steps (2B LE), 0x15 step time (5B LE, 6.4 ns units),
+          0x16 direction (0 normal / 1 updown).
+        """
+        if self._in_list_mode():
+            self._command_wait(':LIST OFF')
+            self._list_state = 0
+
+        sweep = self._scan_frequencies
+        if isinstance(sweep, tuple) and len(sweep) == 3:
+            start, stop, steps = float(sweep[0]), float(sweep[1]), int(sweep[2])
+        else:
+            points = np.asarray(sweep, dtype=np.float64)
+            start, stop, steps = float(points[0]), float(points[-1]), len(points)
+
+        dwell = 1.0 / float(self._scan_sample_rate) if self._scan_sample_rate else 1e-3
+        if dwell < 100e-6:
+            dwell = 100e-6
+
+        # Triggered run mode with the timer as trigger source (same as HID).
+        self._command_wait(':INIT:CONT OFF')
+        self._command_wait(':TRIG:SOUR 2')
+        self._command_wait(':TRIG:ADV ONC')
+
+        self._command_wait(':POWer {}'.format(self._scan_power))
+        self._command_wait(':FRSW:STAR {}'.format(int(start)))
+        self._command_wait(':FRSW:STOP {}'.format(int(stop)))
+        self._command_wait(':FRSW:STEP {}'.format(steps))
+        self._command_wait(':FRSW:TIME {}'.format(dwell))
+        self._command_wait(':FRSW:DIR NORM')
+        self._command_wait(':FRSW ON')
 
     def _list_entry(self, step, frequency_hz, power_dbm, dwell_s, advance, last):
         """Build a 0x1F list entry (16 bytes, verified on an LS1291D).
