@@ -135,15 +135,8 @@ class MicrowaveTabor(MicrowaveTaborBase):
             pass
         return write_ep, read_ep
 
-    def _bin_xfer(self, payload, write_only, read_len=None):
-        """Send a CP2130 command block; return the response bytes or None.
-
-        `read_len` is the number of response bytes to read back. The bridge
-        sizes a write-read reply to the request, so this defaults to the
-        payload length; queries whose response is larger than the command
-        (e.g. System Information: 2-byte command, 24-byte reply) pass it
-        explicitly.
-        """
+    def _bin_xfer(self, payload, write_only):
+        """Send a CP2130 command block; return the response bytes or None."""
         write_ep, read_ep = self._cp2130_endpoints()
         cmd = 0x01 if write_only else 0x02
         header = struct.pack('<HBBI', 0x0000, cmd, 0x00, len(payload))
@@ -154,11 +147,7 @@ class MicrowaveTabor(MicrowaveTaborBase):
         if write_only:
             return None
         try:
-            # Read back exactly the response length. A fixed 64-byte read
-            # gets a short packet and libusb pads it, which is why queries
-            # were coming back as 0xFF fill.
-            length = len(payload) if read_len is None else read_len
-            raw = self._device.read(read_ep, length, timeout=1500)
+            raw = self._device.read(read_ep, 64, timeout=1500)
         except Exception:
             return None
         return bytes(raw)
@@ -174,7 +163,7 @@ class MicrowaveTabor(MicrowaveTaborBase):
         (code + don't-care), so a 1-byte-response query sends 2 bytes.
         """
         payload = bytes([code]) + bytes(nparams)
-        raw = self._bin_xfer(payload, write_only=False, read_len=response_len)
+        raw = self._bin_xfer(payload, write_only=False)
         if raw is None:
             return None
         return raw if response_len is None else raw[:response_len]
